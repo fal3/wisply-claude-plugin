@@ -16,6 +16,7 @@ const WISPLY_TOOL = 'mcp__plugin_wisply-local_wisply__list_memos'
 const SURFACES = ['terminal', 'desktop'] as const
 const BAND_PROPS = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 8,
   bodyColumns: 100,
