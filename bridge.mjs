@@ -65,7 +65,7 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 
 // One HTTP exchange through node:http with the caller's own agent; see
 // createHttpTransport for why. An oversized body rejects with TOO_LARGE.
-function exchange(agent, target, {method, path, headers, body, timeoutMs, maxBytes}) {
+function exchange(agent, target, {method, path, headers, body, timeoutMs, maxBytes, signal}) {
   return new Promise((resolve, reject) => {
     const request = http.request({
       host: target.hostname,
@@ -96,6 +96,12 @@ function exchange(agent, target, {method, path, headers, body, timeoutMs, maxByt
       response.on('error', reject);
     });
     request.on('error', reject);
+    if (signal) {
+      const cancel = () => request.destroy(new Error('Cancelled'));
+      if (signal.aborted) return cancel();
+      signal.addEventListener('abort', cancel, {once:true});
+      request.once('close', () => signal.removeEventListener('abort', cancel));
+    }
     request.end(body);
   });
 }
@@ -107,14 +113,14 @@ function exchange(agent, target, {method, path, headers, body, timeoutMs, maxByt
  * token in it, anywhere else. It never follows redirects, aborts at the
  * timeout, and stops reading past MAX_RESPONSE_BYTES.
  * @param {string} url
- * @returns {(request: {body: string, headers: Record<string,string>, timeoutMs: number}) => Promise<{status: number, text: string}>}
+ * @returns {(request: {body: string, headers: Record<string,string>, timeoutMs: number, signal?: AbortSignal}) => Promise<{status: number, text: string}>}
  */
 export function createHttpTransport(url) {
   const target = new URL(url);
   const agent = new http.Agent({keepAlive:false});
-  return async ({body, headers, timeoutMs}) => {
+  return async ({body, headers, timeoutMs, signal}) => {
     const {status, text} = await exchange(agent, target, {
-      method:'POST', path:target.pathname, headers, body, timeoutMs, maxBytes:MAX_RESPONSE_BYTES,
+      method:'POST', path:target.pathname, headers, body, timeoutMs, maxBytes:MAX_RESPONSE_BYTES, signal,
     });
     return {status, text};
   };
@@ -126,16 +132,16 @@ export function createHttpTransport(url) {
  * token), through an agent of its own, never following redirects, aborting
  * at the timeout and reading at most MAX_IDENTITY_BYTES.
  * @param {string} url
- * @returns {(request: {nonce: string, timeoutMs?: number}) => Promise<{status: number, text: string, headers?: Record<string, unknown>}>}
+ * @returns {(request: {nonce: string, timeoutMs?: number, signal?: AbortSignal}) => Promise<{status: number, text: string, headers?: Record<string, unknown>}>}
  */
 export function createIdentityTransport(url) {
   const target = new URL(url);
   const agent = new http.Agent({keepAlive:false});
-  return async ({nonce, timeoutMs = IDENTITY_TIMEOUT_MS}) => {
+  return async ({nonce, timeoutMs = IDENTITY_TIMEOUT_MS, signal}) => {
     if (typeof nonce !== 'string' || !/^[0-9a-f]{32,128}$/.test(nonce)) throw new Error('Invalid nonce');
     return exchange(agent, target, {
       method:'GET', path:`${target.pathname}?nonce=${nonce}`, headers:{Accept:'application/json'},
-      body:undefined, timeoutMs, maxBytes:MAX_IDENTITY_BYTES,
+      body:undefined, timeoutMs, maxBytes:MAX_IDENTITY_BYTES, signal,
     });
   };
 }
@@ -163,13 +169,14 @@ const isWrongAnswer = (failure) => failure?.code === TOO_LARGE || /^HPE_/.test(S
  * @param {ReturnType<typeof createIdentityTransport>} identityTransport
  * @param {string} token
  * @param {string} notWisply the client's message for a failed proof
+ * @param {AbortSignal} [signal]
  * @returns {Promise<string | null>}
  */
-async function identityProblem(identityTransport, token, notWisply) {
+async function identityProblem(identityTransport, token, notWisply, signal) {
   const nonce = newNonce();
   let response;
   try {
-    response = await identityTransport({nonce, timeoutMs:IDENTITY_TIMEOUT_MS});
+    response = await identityTransport({nonce, timeoutMs:IDENTITY_TIMEOUT_MS, signal});
   } catch (failure) {
     return isWrongAnswer(failure) ? notWisply : UNAVAILABLE_MESSAGE;
   }
@@ -198,15 +205,16 @@ function initializeResult(params) {
  * `readToken` runs only for a tools/call of one of the four read-only tools
  * with valid arguments, never for the handshake or a refused call.
  * @param {unknown} message
- * @param {{token?: unknown, readToken?: () => Promise<unknown>,
+ * @param {{signal?: AbortSignal, token?: unknown, readToken?: () => Promise<unknown>,
  *   messages?: {setup: string, notWisply: string, scope: string},
  *   transport?: ReturnType<typeof createHttpTransport>,
  *   identityTransport?: ReturnType<typeof createIdentityTransport>}} [options]
  */
 export async function handle(message, {
-  token, readToken, messages = CLAUDE_CODE_MESSAGES,
+  token, readToken, signal, messages = CLAUDE_CODE_MESSAGES,
   transport = defaultTransport, identityTransport = defaultIdentityTransport,
 } = {}) {
+  if (signal?.aborted) return undefined;
   const hasID = Object.hasOwn(message ?? {}, 'id');
   const id = hasID ? message.id : null;
   if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string' ||
@@ -230,10 +238,12 @@ export async function handle(message, {
   // Missing, unresolved ${...} placeholders, CR/LF injection and anything not
   // shaped like a Wisply token are refused before any request is made.
   const bearer = usableToken(readToken ? await readToken() : token);
+  if (signal?.aborted) return undefined;
   if (!bearer) return toolError(id, messages.setup);
 
   // The token goes only to a listener that has just proved it is Wisply.
-  const problem = await identityProblem(identityTransport, bearer, messages.notWisply);
+  const problem = await identityProblem(identityTransport, bearer, messages.notWisply, signal);
+  if (signal?.aborted) return undefined;
   if (problem) return toolError(id, problem);
 
   let response;
@@ -241,11 +251,12 @@ export async function handle(message, {
     response = await transport({
       body: JSON.stringify({jsonrpc:'2.0', id, method:'tools/call', params:{name, arguments:args}}),
       headers: {'Content-Type':'application/json', Accept:'application/json', Authorization:`Bearer ${bearer}`},
-      timeoutMs: requestTimeoutMs(message),
+      timeoutMs: requestTimeoutMs(message), signal,
     });
   } catch {
-    return toolError(id, UNAVAILABLE_MESSAGE);
+    return signal?.aborted ? undefined : toolError(id, UNAVAILABLE_MESSAGE);
   }
+  if (signal?.aborted) return undefined;
   // Redirects (3xx) are never followed, and like any other non-2xx status
   // they end the call here.
   if (!(response.status >= 200 && response.status < 300)) return toolError(id, REQUEST_FAILED_MESSAGE);
@@ -253,8 +264,13 @@ export async function handle(message, {
   try { answer = JSON.parse(response.text); } catch { return toolError(id, UNAVAILABLE_MESSAGE); }
   if (answer?.jsonrpc !== '2.0' || answer.id !== id) return toolError(id, UNAVAILABLE_MESSAGE);
   if (isObject(answer.error) && answer.error.code === TOOL_NOT_PERMITTED) return toolError(id, messages.scope);
-  if (isObject(answer.error) && Number.isInteger(answer.error.code) && typeof answer.error.message === 'string') {
-    return error(id, answer.error.code, answer.error.message);
+  if (Object.hasOwn(answer, 'error')) {
+    // Error text and data can echo a search query or other private input.
+    const code = answer.error?.code;
+    if (!Number.isSafeInteger(code)) return toolError(id, UNAVAILABLE_MESSAGE);
+    return error(id, code, code === -32602
+      ? 'Wisply rejected the tool arguments. Check the requested fields.'
+      : 'Wisply could not complete the request. Check Wisply on this Mac.');
   }
   if (!isObject(answer.result) || !Array.isArray(answer.result.content)) return toolError(id, UNAVAILABLE_MESSAGE);
   return reply(id, answer.result);
@@ -269,13 +285,50 @@ export async function handle(message, {
  * @param {Parameters<typeof handle>[1]} options
  */
 export async function serve(input, output, options) {
+  const pending = new Map();
+  const send = result => output.write(JSON.stringify(result) + '\n');
+  let queued = 0;
+  let tail = Promise.resolve();
   for await (const line of createInterface({input, crlfDelay:Infinity})) {
     if (!line.trim()) continue;
-    let result;
-    try { result = await handle(JSON.parse(line), options); }
-    catch { result = error(null, -32700, 'Invalid JSON'); }
-    if (result) output.write(JSON.stringify(result)+'\n');
+    let message;
+    try { message = JSON.parse(line); } catch { /* handled in order below */ }
+    // Read notifications immediately, even during a Keychain lookup or a
+    // network request. The optional reason is never logged or echoed.
+    const valid = message?.jsonrpc === '2.0' && typeof message.method === 'string';
+    if (valid && !Object.hasOwn(message, 'id')) {
+      if (message.method === 'notifications/cancelled') {
+        const {requestId, reason} = message.params ?? {};
+        if (reason === undefined || typeof reason === 'string') pending.get(requestId)?.abort();
+      }
+      continue;
+    }
+
+    const id = typeof message?.id === 'number' || typeof message?.id === 'string' ? message.id : null;
+    if (queued >= 128) {
+      send(error(id, -32000, 'Too many requests in progress'));
+      continue;
+    }
+    const track = valid && id !== null && message.method !== 'initialize';
+    const duplicate = track && pending.has(id);
+    const controller = track && !duplicate ? new AbortController() : undefined;
+    if (controller) pending.set(id, controller);
+    queued++;
+    tail = tail.then(async () => {
+      try {
+        if (message === undefined) return send(error(null, -32700, 'Invalid JSON'));
+        if (duplicate) return send(error(null, -32600, 'Invalid JSON-RPC request'));
+        const result = await handle(message, {...options, signal:controller?.signal});
+        if (result && !controller?.signal.aborted) send(result);
+      } catch {
+        if (!controller?.signal.aborted) send(error(id, -32603, 'Internal error'));
+      } finally {
+        if (controller) pending.delete(id);
+        queued--;
+      }
+    });
   }
+  await tail;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
