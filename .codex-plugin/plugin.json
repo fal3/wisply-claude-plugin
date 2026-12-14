@@ -1,6 +1,6 @@
 {
   "name": "wisply-local",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Read-only access to your Wisply memos, transcript excerpts, live transcript and action items from Codex on the Mac running Wisply. Talks only to the Wisply app on 127.0.0.1.",
   "keywords": ["wisply", "transcription", "meetings", "voice-memos", "local", "privacy", "mcp", "macos"],
   "skills": "./codex/skills/",

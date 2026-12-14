@@ -8,8 +8,9 @@ import http from 'node:http';
 import net from 'node:net';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
+import {PassThrough, Readable} from 'node:stream';
 import {fileURLToPath} from 'node:url';
-import {IDENTITY_TIMEOUT_MS, MAX_IDENTITY_BYTES, createHttpTransport, createIdentityTransport, handle} from './bridge.mjs';
+import {IDENTITY_TIMEOUT_MS, MAX_IDENTITY_BYTES, createHttpTransport, createIdentityTransport, handle, serve} from './bridge.mjs';
 import {expectedProof, newNonce, proofMatches, tokenScope} from './lib/identity.mjs';
 import {
   MAX_RESPONSE_BYTES,
@@ -148,9 +149,117 @@ test('app failures become tool errors that leak neither token nor body', async (
     assert.ok(!JSON.stringify(result).includes(TOKEN));
     assert.ok(!JSON.stringify(result).includes('private-data'));
   }
-  const appError=await handle(request('tools/call',{name:'list_memos'}),{token:TOKEN,identityTransport:identityStub(),transport:async()=>({status:200,text:JSON.stringify({jsonrpc:'2.0',id:'synthetic-1',error:{code:-32602,message:'Invalid limit',data:{secret:'x'}}})})});
-  assert.deepEqual(appError.error,{code:-32602,message:'Invalid limit'});
+  for (const code of [-32602, -32603, -32099]) {
+    const appError = await handle(request('tools/call', {name:'list_memos'}), {
+      token:TOKEN, identityTransport:identityStub(),
+      transport:async () => json({jsonrpc:'2.0', id:'synthetic-1',
+        error:{code, message:'private-data ' + TOKEN, data:{secret:'private-data'}}}),
+    });
+    assert.equal(appError.error.code, code);
+    assert.match(appError.error.message, /Wisply/);
+    assert.ok(!JSON.stringify(appError).includes(TOKEN));
+    assert.ok(!JSON.stringify(appError).includes('private-data'));
+  }
 });
+
+const frame = value => JSON.stringify(value) + '\n';
+const cancel = requestId => ({jsonrpc:'2.0', method:'notifications/cancelled', params:{requestId, reason:'private-reason'}});
+const read = id => ({...request('tools/call', {name:'list_memos'}), id});
+
+test('a cancelled read queued in stdio never reaches the token source or Wisply', async () => {
+  const lines = [read(1), read(2), read('2'), cancel(2), cancel(2), cancel(3), read(3)];
+  const sent = [];
+  const frames = [];
+  let tokens = 0;
+  await serve(Readable.from([lines.map(frame).join('')]), {write:line => frames.push(JSON.parse(line))}, {
+    readToken: async () => { tokens++; return CONNECTOR; },
+    identityTransport: identityStub(),
+    transport: async ({body}) => {
+      const {id} = JSON.parse(body);
+      sent.push(id);
+      return json({jsonrpc:'2.0', id, result:{content:[]}});
+    },
+  });
+  assert.deepEqual(sent, [1, '2', 3]);
+  assert.equal(tokens, 3);
+  assert.deepEqual(frames.map(f => f.id), sent);
+});
+
+for (const phase of ['token', 'challenge', 'response']) {
+  test('cancellation during ' + phase + ' drops the read and the late reply', {timeout:5000}, async () => {
+    const io = new PassThrough();
+    const frames = [];
+    const steps = [];
+    const step = async name => {
+      steps.push(name);
+      if (phase !== name) return;
+      io.end(frame(cancel(3)) + frame({...request('ping'), id:4}));
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const run = serve(io, {write:line => frames.push(JSON.parse(line))}, {
+      readToken: async () => { await step('token'); return CONNECTOR; },
+      identityTransport: async ({nonce}) => { await step('challenge'); return json(identityBody(nonce)); },
+      transport: async () => {
+        await step('response');
+        return json({jsonrpc:'2.0', id:3, result:{content:[{type:'text', text:'private-result'}]}});
+      },
+    });
+    io.write(frame(read(3)));
+    await run;
+    assert.deepEqual(frames, [{jsonrpc:'2.0',id:4,result:{}}]);
+    assert.ok(steps.includes(phase));
+    assert.equal(steps.at(-1), phase);
+  });
+}
+
+test('a full queue and duplicate ID cannot block cancellation or read a second time', async () => {
+  const lines = [read(1), read(1), ...Array.from({length:126}, (_, id) => ({...request('ping'), id:id+2})),
+    read(128), cancel(1)];
+  const frames = [];
+  let lookups = 0;
+  await serve(Readable.from([lines.map(frame).join('')]), {write:line => frames.push(JSON.parse(line))}, {
+    readToken: async () => {
+      lookups++;
+      // Keep the first request pending while readline consumes the burst.
+      await new Promise(resolve => setImmediate(resolve));
+      return CONNECTOR;
+    },
+    identityTransport:identityStub(), transport:refuse,
+  });
+  // The first lookup might already be running. The second must not run.
+  assert.ok(lookups <= 1);
+  assert.equal(frames.find(f => f.id === 128).error.code, -32000);
+  assert.equal(frames.find(f => f.id === null).error.code, -32600);
+  assert.equal(frames.some(f => f.id === 1), false);
+  assert.equal(frames.length, 128);
+});
+
+test('malformed notifications and attempts to cancel initialization are ignored', async () => {
+  const lines = [{...request('initialize'),id:0}, cancel(0), read(1), {...cancel(1),params:{requestId:1, reason:42}}];
+  const frames = [];
+  await serve(Readable.from([lines.map(frame).join('')]), {write:line => frames.push(JSON.parse(line))}, {
+    token:CONNECTOR, identityTransport:identityStub(),
+    transport:async () => json({jsonrpc:'2.0', id:1, result:{content:[]}}),
+  });
+  assert.deepEqual(frames.map(f => f.id), [0, 1]);
+  assert.deepEqual(frames[1].result.content, []);
+});
+
+for (const method of ['GET', 'POST']) {
+  test('cancellation releases the ' + method + ' socket while the listener is still waiting', {timeout:5000}, async t => {
+    const control = new AbortController();
+    const mock = await listen((req, res) => {
+      assert.equal(req.method, method);
+      control.abort();
+    });
+    t.after(() => { mock.server.closeAllConnections(); return mock.close(); });
+    const signal = control.signal;
+    const operation = method === 'GET'
+      ? createIdentityTransport(mock.url)({nonce:newNonce(), signal, timeoutMs:10000})
+      : createHttpTransport(mock.url)({body:'{}', headers:{}, signal, timeoutMs:10000});
+    await assert.rejects(operation, /Cancelled/);
+  });
+}
 
 test('a tool the token is not scoped for (-32003) becomes a plain tool error', async () => {
   const transport = recorder(async () => json({jsonrpc:'2.0',id:'synthetic-1',error:{code:-32003,message:'Tool not permitted for this token',data:'private-data'}}));
