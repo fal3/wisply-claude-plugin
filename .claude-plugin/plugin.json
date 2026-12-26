@@ -1,7 +1,7 @@
 {
   "name": "wisply-local",
   "displayName": "Wisply Local Connector",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Read-only access to your Wisply memos, transcript excerpts, live transcript and action items from Claude Code on the Mac running Wisply, plus a status line and quote button for live recordings. Talks only to the Wisply app on 127.0.0.1.",
   "author": {
     "name": "Alex Fallah",
@@ -16,6 +16,8 @@
   "supportUrl": "https://github.com/fal3/wisply-claude-plugin/issues",
   "privacyPolicyUrl": "https://www.wisply.ai/privacy",
   "termsOfServiceUrl": "https://www.wisply.ai/terms",
+  "icon": "./.claude-plugin/icon.png",
+  "network": { "hosts": ["127.0.0.1"] },
   "types": "./types/index.d.ts",
   "userConfig": {
     "wisply_mcp_token": {
