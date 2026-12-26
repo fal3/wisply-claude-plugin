@@ -12,6 +12,8 @@ import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
+import {WISPLY_ENDPOINT, WISPLY_IDENTITY_ENDPOINT} from './lib/shared.mjs';
+
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const readJson = (path) => JSON.parse(readFileSync(join(ROOT, path), 'utf8'));
 
@@ -118,6 +120,16 @@ test('category and keywords are lowercase discovery tags', () => {
   assert.ok(Array.isArray(entry.keywords) && entry.keywords.length > 0);
   for (const keyword of entry.keywords) assert.match(keyword, KEBAB);
   assert.equal(new Set(entry.keywords).size, entry.keywords.length, 'no duplicate keywords');
+});
+
+test('plugin.json declares the listing icon and the only host the plugin reaches', () => {
+  // The directory reads `icon` for the listing, and `claude plugin validate`
+  // prints `network.hosts` as what the plugin reaches. Both must stay true.
+  assert.match(plugin.icon, /^\.\/[\w./-]+\.png$/);
+  const icon = readFileSync(join(ROOT, plugin.icon));
+  assert.deepEqual([...icon.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 'icon is a PNG');
+  const endpoints = [WISPLY_ENDPOINT, WISPLY_IDENTITY_ENDPOINT].map((url) => new URL(url).hostname);
+  assert.deepEqual(plugin.network, {hosts: [...new Set(endpoints)]});
 });
 
 test('package.json points at the same repository', () => {
